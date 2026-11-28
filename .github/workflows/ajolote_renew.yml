@@ -1,17 +1,13 @@
 name: Ajolote Renew
 
-# Ajolote Hosting（ajolote.lat）免费服自动续期
-#  · 免费计划：续期完全免费，代价是看一个 ~40s 的站内广告（provider=placeholder，无需真人）
-#  · 每次续期 +7 天；到期停机不能启动，+30 天（deleteAt）删档连世界一起删
-#  · 另：每次开机也自动续期（本 workflow 不改动开机状态，纯广告续期）
-#  · 剩余 < 3 天自动续；330min 长驻循环（30 分钟一轮）+ GH_PAT 自派发接力 + schedule 兜底
+# Ajolote Hosting（ajolote.lat）免费服自动续期（集成 sing-box Hysteria2 流量转发）
 on:
   schedule:
     - cron: '7 */6 * * *'
   workflow_dispatch:
     inputs:
       run_minutes:
-        description: '本轮守护时长（分钟，默认 330；快测填 1）'
+        description: '本轮守护时长（分钟，默认 14）'
         required: false
         default: '14'
       force:
@@ -39,18 +35,84 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: 启动 sing-box Hysteria2 代理转发
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HYSTERIA2_URI: ${{ secrets.HYSTERIA2_URI || 'hysteria2://801248a8-9b48-4434-bb1d-4c7c0519255c@207.174.28.241:58993/?sni=www.bing.com&alpn=h3&insecure=1#US-Baxet_Group_Inc.' }}
+        run: |
+          set -e
+          echo "📦 下载 sing-box..."
+          DL_URL=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | grep -oE 'https://[^"]+linux-amd64\.tar\.gz' | head -n 1)
+          curl -fsSL "$DL_URL" -o /tmp/sing-box.tar.gz
+          tar -xzf /tmp/sing-box.tar.gz -C /tmp
+          install -m 755 /tmp/sing-box-*/sing-box /usr/local/bin/sing-box
+
+          python3 - <<'EOF'
+          import json, os, urllib.parse
+
+          uri = os.environ["HYSTERIA2_URI"].strip()
+          u = urllib.parse.urlsplit(uri)
+          qs = urllib.parse.parse_qs(u.query)
+
+          sni = qs.get("sni", [u.hostname])[0]
+          alpn = qs.get("alpn", ["h3"])
+          insecure = qs.get("insecure", ["0"])[0] in ("1", "true", "True")
+
+          cfg = {
+              "log": {"level": "warn"},
+              "inbounds": [
+                  {
+                      "type": "mixed",
+                      "tag": "mixed-in",
+                      "listen": "127.0.0.1",
+                      "listen_port": 10808
+                  }
+              ],
+              "outbounds": [
+                  {
+                      "type": "hysteria2",
+                      "tag": "hy2-out",
+                      "server": u.hostname,
+                      "server_port": u.port or 443,
+                      "password": urllib.parse.unquote(u.username or ""),
+                      "tls": {
+                          "enabled": True,
+                          "server_name": sni,
+                          "insecure": insecure,
+                          "alpn": alpn
+                      }
+                  }
+              ]
+          }
+          with open("/tmp/singbox.json", "w", encoding="utf-8") as f:
+              json.dump(cfg, f, indent=2)
+          print(f"✅ 已生成 sing-box 配置 -> {u.hostname}:{u.port} (SNI={sni}, insecure={insecure})")
+          EOF
+
+          nohup sing-box run -c /tmp/singbox.json >/tmp/singbox.log 2>&1 &
+          sleep 2
+          if ! pgrep -x sing-box >/dev/null; then
+            echo "❌ sing-box 启动失败，日志如下："
+            cat /tmp/singbox.log
+            exit 1
+          fi
+          echo "✅ sing-box 已在 127.0.0.1:10808 运行"
+
       - name: 续期巡检
         id: run
         env:
           AJOLOTE_EMAIL: ${{ secrets.AJOLOTE_EMAIL }}
           AJOLOTE_PASSWORD: ${{ secrets.AJOLOTE_PASSWORD }}
+          PROXY_URL: http://127.0.0.1:10808
           RUN_MINUTES: ${{ github.event.inputs.run_minutes || '14' }}
           FORCE: ${{ github.event.inputs.force || '' }}
         run: |
           if [ -n "$FORCE" ]; then
             python3 renew_ajolote.py --force
           else
-            python3 renew_ajolote.py 
+            python3 renew_ajolote.py
           fi
 
       - name: 回写 session/状态
@@ -64,11 +126,9 @@ jobs:
           fi
           git add ajolote_state.json
           git commit -m "state: ajolote renewal cache [skip ci]" || true
-          # 状态回写竞态：并发/接力轮次同时写 axolotl，裸 push 会被拒。
-          # fetch+rebase 后重试 3 次；仍失败只告警——绝不让它把整轮判成 failure。
           for i in 1 2 3; do
-            git fetch -q origin axolotl || true
-            git -c user.name='zx-build' -c user.email='build@zx.local' rebase -X theirs origin/axolotl >/dev/null 2>&1 \
+            git fetch -q origin main || true
+            git -c user.name='zx-build' -c user.email='build@zx.local' rebase -X theirs origin/main >/dev/null 2>&1 \
               || { git rebase --abort >/dev/null 2>&1 || true; }
             if git push origin HEAD:main 2>/dev/null; then
               echo "✅ 状态已回写（第 $i 次尝试）"
