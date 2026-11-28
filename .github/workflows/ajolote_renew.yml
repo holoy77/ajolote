@@ -1,6 +1,6 @@
 name: Ajolote Renew
 
-# Ajolote Hosting（ajolote.lat）免费服自动续期（集成 sing-box Hysteria2 流量转发）
+# Ajolote Hosting（ajolote.lat）免费服自动续期（sing-box Hysteria2 转发，节点已通过 Secrets 隐藏）
 on:
   schedule:
     - cron: '7 */6 * * *'
@@ -38,9 +38,14 @@ jobs:
       - name: 启动 sing-box Hysteria2 代理转发
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          HYSTERIA2_URI: ${{ secrets.HYSTERIA2_URI || 'hysteria2://801248a8-9b48-4434-bb1d-4c7c0519255c@207.174.28.241:58993/?sni=www.bing.com&alpn=h3&insecure=1#US-Baxet_Group_Inc.' }}
+          HYSTERIA2_URI: ${{ secrets.PROXY_URL }}
         run: |
           set -e
+          if [ -z "$HYSTERIA2_URI" ]; then
+            echo "❌ 未检测到 secrets.PROXY_URL，终止运行以防直连"
+            exit 1
+          fi
+
           echo "📦 下载 sing-box..."
           DL_URL=$(curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
             https://api.github.com/repos/SagerNet/sing-box/releases/latest \
@@ -88,7 +93,7 @@ jobs:
           }
           with open("/tmp/singbox.json", "w", encoding="utf-8") as f:
               json.dump(cfg, f, indent=2)
-          print(f"✅ 已生成 sing-box 配置 -> {u.hostname}:{u.port} (SNI={sni}, insecure={insecure})")
+          print("✅ sing-box 配置已从 Secret 加载完成")
           EOF
 
           nohup sing-box run -c /tmp/singbox.json >/tmp/singbox.log 2>&1 &
