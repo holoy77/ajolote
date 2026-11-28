@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Ajolote Hosting（ajolote.lat）免费服自动续期
+# Ajolote Hosting（ajolote.lat）免费服自动续期（支持 sing-box 本地代理转发）
 #
 # 机制（2026-11-13 实测）：
 #   登录 NextAuth：GET /api/auth/csrf → POST /api/auth/callback/credentials
@@ -16,7 +16,8 @@
 # 环境变量：
 #   AJOLOTE_EMAIL / AJOLOTE_PASSWORD   登录凭据（必填）
 #   AJOLOTE_BASE                       默认 https://ajolote.lat
-#   AJOLOTE_SERVER                     默认 cmwem4vv00002w8fo5kvc11pf（Ajolote Free）
+#   AJOLOTE_SERVER                     默认 cmwzv2dln002ebyfoyatrwmxs
+#   PROXY_URL                          本地 sing-box 代理地址，如 http://127.0.0.1:10808
 #
 # 用法：
 #   python3 renew_ajolote.py               # 单趟：临期(<3天)才续
@@ -41,6 +42,12 @@ BASE = os.environ.get("AJOLOTE_BASE", "https://ajolote.lat").rstrip("/")
 EMAIL = os.environ.get("AJOLOTE_EMAIL", "").strip()
 PASSWORD = os.environ.get("AJOLOTE_PASSWORD", "").strip()
 SERVER = os.environ.get("AJOLOTE_SERVER", "cmwzv2dln002ebyfoyatrwmxs").strip()
+PROXY_URL = (
+    os.environ.get("PROXY_URL")
+    or os.environ.get("HTTPS_PROXY")
+    or os.environ.get("HTTP_PROXY")
+    or ""
+).strip()
 STATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ajolote_state.json")
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -56,12 +63,36 @@ def log(msg):
 
 
 class Api:
-    """带 cookie jar 的极简 HTTP 客户端（cookie jar 用于登录双提交）"""
+    """带 cookie jar 与可选 sing-box HTTP 代理的极简 HTTP 客户端"""
 
-    def __init__(self):
+    def __init__(self, proxy_url=""):
+        self.proxy_url = proxy_url
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar))
+        handlers = [urllib.request.HTTPCookieProcessor(self.jar)]
+        if self.proxy_url:
+            handlers.append(urllib.request.ProxyHandler({
+                "http": self.proxy_url,
+                "https": self.proxy_url,
+            }))
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def check_proxy(self):
+        """验证代理通道与当前出口 IP"""
+        if not self.proxy_url:
+            log("🌐 未配置 PROXY_URL，使用直连网络")
+            return
+        log(f"🌐 启用 sing-box 代理转发: {self.proxy_url}")
+        for probe in ("https://api.ip.sb/ip", "https://ifconfig.me/ip"):
+            try:
+                req = urllib.request.Request(probe, headers={"User-Agent": "curl/8.0"})
+                with self.opener.open(req, timeout=15) as resp:
+                    ip = resp.read().decode("utf-8", "replace").strip()
+                    if ip:
+                        log(f"✅ 代理转发验证成功，当前出口 IP: {ip}")
+                        return
+            except Exception as e:  # noqa: BLE001
+                log(f"⚠️ 代理探测 {probe} 失败: {type(e).__name__}: {e}")
+        log("⚠️ 代理出口 IP 探测未返回结果，将继续尝试连接目标站点")
 
     def req(self, path, method="GET", body=None, form=None, retries=5):
         url = f"{BASE}{path}"
@@ -100,8 +131,6 @@ class Api:
                     continue
                 return e.code, d
             except Exception as e:  # noqa: BLE001
-                # 超时/连接重置（GitHub runner 到 ajolote.lat 偶发）：指数退避重试，
-                # 别让一次网络抖动把 330 分钟的守护轮次判死（2026-11-13 22:53 实况）。
                 last = (0, {"error": f"{type(e).__name__}: {e}"})
                 if attempt < retries - 1:
                     time.sleep(5 * (attempt + 1))
@@ -155,7 +184,6 @@ def login(api):
     st2, d2 = api.req("/api/auth/callback/credentials", method="POST",
                       form={"csrfToken": csrf, "email": EMAIL,
                             "password": PASSWORD, "json": "true"})
-    # 成功 = 302 被 opener 跟随 → 200/302 均可能；失败返回 {"url":.../error}
     if api.session_token():
         log("✅ 登录成功（session token 已取）")
         return True
@@ -257,13 +285,9 @@ def pass_once(api, force=False):
 
 
 def loop(minutes, force=False):
-    """长驻守护：30 分钟一轮（bkt 装甲，接力由 workflow 负责）。
-
-    容错策略（2026-11-13 改进）：单轮失败**不再判死整轮**。
-    原实现用 ok_all 累积，任一轮网络抖动就 exit 2 → 330 分钟守护直接结束、
-    还落个红叉。现在只有「连续 3 轮全失败」才 exit 2，其余情况照常守到期满。
-    """
-    api = Api()
+    """长驻守护：30 分钟一轮（bkt 装甲，接力由 workflow 负责）。"""
+    api = Api(proxy_url=PROXY_URL)
+    api.check_proxy()
     deadline = time.time() + minutes * 60
     cycles = 0
     consecutive_fail = 0
@@ -312,7 +336,8 @@ def main():
     if args.loop:
         return loop(args.loop, force=args.force)
 
-    api = Api()
+    api = Api(proxy_url=PROXY_URL)
+    api.check_proxy()
     try:
         ok = pass_once(api, force=args.force)
     except Exception as e:  # noqa: BLE001
